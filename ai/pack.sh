@@ -1,27 +1,33 @@
 #!/usr/bin/env bash
 # =============================================================================
-# ai/pack.sh — Snapshot /workspace wholesale and push to GHCR via ORAS.
+# ai/pack.sh — End-of-day: snapshot /workspace → GHCR via ORAS.
 #
-# Run this INSIDE the running vast.ai instance you want to freeze.
+# Run this manually at the END of your work session, BEFORE destroying
+# the RunPod Network Volume.
 #
-# Everything in $WORKSPACE_DIR is packed as-is — conda envs installed
-# under workspace, code, configs, everything.  No selective logic.
+# Workflow:
+#   1. Removes the sentinel file (.ghcr_restored) so tomorrow's first pod
+#      knows to do a fresh restore.
+#   2. Packs /workspace as-is (conda envs, code, configs — everything).
+#   3. Pushes to GHCR.  Content-addressed: unchanged files are not re-uploaded.
 #
-# Exclusions (things that don't belong in a snapshot):
-#   *.ckpt / *.pth / *.safetensors / *.h5 — model weights (put these in R2)
-#   outputs/ / wandb/ / runs/             — training logs (put these in R2)
-#   __pycache__ / *.pyc / .git            — transient / not needed
+# After this script completes: destroy the Network Volume in RunPod's UI.
+# Tomorrow: create a new Network Volume, start a pod, run ai/onstart.sh.
 #
-# Usage (on the vast.ai instance):
-#   export GITHUB_USER=... GITHUB_TOKEN=... GHCR_AI_REPO=...
-#   bash pack.sh [--tag v1] [--include-weights]
+# Exclusions (should live in R2, not GHCR):
+#   *.ckpt / *.pth / *.safetensors / *.h5 — model weights
+#   outputs/ / wandb/ / runs/             — training artefacts
+#   __pycache__ / *.pyc / .git            — transient
+#
+# Usage (inside any RunPod pod with the Network Volume mounted):
+#   bash ai/pack.sh [--tag v1] [--include-weights]
 #
 # Dependencies (auto-installed if absent): oras, zstd
 # =============================================================================
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-[[ -f "${SCRIPT_DIR}/../.env" ]] && source "${SCRIPT_DIR}/../.env"
+[[ -f "${SCRIPT_DIR}/.env" ]] && source "${SCRIPT_DIR}/.env"
 for f in /root/.env /workspace/.env; do [[ -f "$f" ]] && source "$f"; done
 
 # ── Configuration ─────────────────────────────────────────────────────────────
@@ -81,6 +87,12 @@ install_oras
 install_zstd
 
 echo "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_USER" --password-stdin
+
+# Remove sentinel so tomorrow's first pod triggers a fresh GHCR restore.
+# (If this pod is not destroyed — unlikely — the sentinel will be re-created
+# by onstart.sh next time it runs.)
+rm -f "${WORKSPACE_DIR}/.ghcr_restored"
+log "Sentinel removed — tomorrow's first pod will do a fresh restore."
 
 # ── Build exclusion list ───────────────────────────────────────────────────────
 EXCLUDES=(

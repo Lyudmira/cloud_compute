@@ -1,25 +1,30 @@
 #!/usr/bin/env bash
 # =============================================================================
-# ai/onstart.sh — Restore /workspace on a fresh vast.ai instance.
+# ai/onstart.sh — Morning restore OR pod-switch handler for RunPod.
 #
-# Paste into vast.ai's "On-start Script" field (Docker or VM mode).
-# Set these env vars in the vast.ai Environment tab:
+# Set as the pod's "Container Start Command" in RunPod, or run manually.
+# Set these env vars in the RunPod pod template / Secrets:
 #   GITHUB_USER, GITHUB_TOKEN, GHCR_AI_REPO, AI_ENV_TAG
 #
-# What it does:
-#   1. Install ORAS (~30 MB binary)
-#   2. Pull workspace artifact(s) from GHCR
-#   3. Reassemble splits if workspace was > 8 GB
-#   4. Extract to $WORKSPACE_DIR  (overwrites existing files)
-#   5. Optionally pull latest checkpoints from R2
+# Behaviour:
+#   FIRST pod of the day (fresh Network Volume, no sentinel):
+#     → Installs ORAS + zstd, pulls workspace from GHCR, extracts.
+#     → Creates /workspace/.ghcr_restored sentinel.
+#     → Total time: ~2-3 min for a 15 GB workspace on a 5 Gbps pod.
+#
+#   CPU ↔ GPU pod switch (Volume already populated, sentinel exists):
+#     → Exits immediately.  Network Volume already has everything.
+#     → Total time: <1 second.
+#
+# End-of-day: run ai/pack.sh, then destroy the Network Volume.
 # =============================================================================
 set -euo pipefail
 
 for f in /root/.env /workspace/.env; do [[ -f "$f" ]] && source "$f"; done
 
 # ── Configuration ─────────────────────────────────────────────────────────────
-: "${GITHUB_USER:?Set GITHUB_USER in vast.ai env vars}"
-: "${GITHUB_TOKEN:?Set GITHUB_TOKEN in vast.ai env vars}"
+: "${GITHUB_USER:?Set GITHUB_USER in RunPod pod env vars}"
+: "${GITHUB_TOKEN:?Set GITHUB_TOKEN in RunPod pod env vars}"
 : "${GHCR_AI_REPO:=ghcr.io/${GITHUB_USER}/vastai-ai-env}"
 : "${AI_ENV_TAG:=latest}"
 : "${WORKSPACE_DIR:=/workspace}"
@@ -27,8 +32,20 @@ for f in /root/.env /workspace/.env; do [[ -f "$f" ]] && source "$f"; done
 ORAS_VERSION="1.2.0"
 PULL_DIR="/tmp/ai_pull_$$"
 LOG="/var/log/onstart_ai.log"
+SENTINEL="${WORKSPACE_DIR}/.ghcr_restored"
 
 log() { echo "[onstart_ai $(date '+%H:%M:%S')] $*" | tee -a "$LOG"; }
+
+# ── Pod-switch detection ───────────────────────────────────────────────────────
+# If this is a CPU↔GPU switch (not a fresh morning start), the sentinel file
+# already exists on the Network Volume.  Skip the entire restore — the Volume
+# already has the workspace.  Exit 0 so the pod finishes starting normally.
+if [[ -f "$SENTINEL" ]]; then
+  log "Sentinel found — Network Volume already populated."
+  log "This looks like a CPU↔GPU pod switch.  Skipping GHCR restore."
+  log "To force a full restore: rm ${SENTINEL} && bash ai/onstart.sh"
+  exit 0
+fi
 
 # ── Install tools ─────────────────────────────────────────────────────────────
 install_oras() {
@@ -107,8 +124,15 @@ RCLONE
     || log "WARNING: rclone checkpoint sync failed."
 fi
 
+# Mark this volume as restored so subsequent pod switches skip the GHCR pull.
+touch "$SENTINEL"
+
 log "======================================"
 log "Restore complete."
 log "  Workspace: ${WORKSPACE_DIR}"
+log "  Sentinel:  ${SENTINEL}"
 log "  Full log:  ${LOG}"
+log ""
+log "CPU↔GPU switches will now skip restore (sentinel present)."
+log "End of day: run ai/pack.sh, then destroy the Network Volume."
 log "======================================"
