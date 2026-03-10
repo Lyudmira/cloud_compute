@@ -1,0 +1,52 @@
+# =============================================================================
+# Sunshine configuration template
+# Copy to ~/.config/sunshine/sunshine.conf on the vast.ai VM.
+# Most settings can also be changed live via the web UI at :47990.
+# =============================================================================
+
+# ── Identity ──────────────────────────────────────────────────────────────────
+# Friendly name shown in Moonlight's host list
+sunshine_name = vastai-gaming
+
+# ── Capture method ────────────────────────────────────────────────────────────
+# nvfbc   — NVIDIA Frame Buffer Capture.  Zero-copy, lowest latency (~1 ms).
+#           Requires NVIDIA driver ≥525 and a consumer/Quadro card (not A100).
+#           If Sunshine logs "NvFBC disabled", switch to x11.
+# x11     — Fallback.  Higher CPU use, slightly higher latency.
+# wlr     — Wayland (not needed here).
+capture = nvfbc
+
+# ── Encoder ───────────────────────────────────────────────────────────────────
+# nvenc   — NVIDIA hardware encoder (NVENC).  Mandatory for low-latency streaming.
+# amdvce  — AMD (not applicable on vast.ai GPU instances).
+# software — CPU encode, DO NOT use for gaming (30+ ms encode latency).
+encoder = nvenc
+
+# ── Video quality presets ─────────────────────────────────────────────────────
+# Moonlight selects bitrate; these are the options it can pick from.
+fps = [30, 60, 120]
+resolutions = [1280x720, 1920x1080, 2560x1440, 3840x2160]
+
+# ── Network ───────────────────────────────────────────────────────────────────
+# If using Tailscale: upnp not needed.
+# If exposing public ports: set to enabled and open 47984-47990 TCP + 47998-48000 UDP
+upnp = disabled
+# Set to your Tailscale IP or leave blank for all interfaces
+address = 0.0.0.0
+
+# Moonlight protocol ports (do not change unless you have a conflict)
+# port    = 47989   # HTTPS
+# http_port = 47988 # HTTP (redirect only)
+
+# ── Audio ─────────────────────────────────────────────────────────────────────
+# Run 'pactl list short sinks' to find the correct sink name.
+# Default works if only one PulseAudio output exists.
+audio_sink = alsa_output.default
+
+# ── Display mapping ───────────────────────────────────────────────────────────
+# 0 = first display (the virtual X display created by onstart.sh)
+display_id = 0
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+# 0=Verbose, 1=Debug, 2=Info, 3=Warning, 4=Error, 5=Fatal
+min_log_level = 2

@@ -1,0 +1,13 @@
+[r2]
+type = s3
+provider = Cloudflare
+; Get these from Cloudflare Dashboard → R2 → Manage R2 API tokens
+access_key_id = YOUR_R2_ACCESS_KEY_ID
+secret_access_key = YOUR_R2_SECRET_ACCESS_KEY
+; Replace YOUR_ACCOUNT_ID with your 32-char Cloudflare account ID
+endpoint = https://YOUR_ACCOUNT_ID.r2.cloudflarestorage.com
+acl = private
+; R2 has no egress fees and no per-request minimum size
+; Bump chunk_size if you have objects > 5 GB
+chunk_size = 64M
+upload_cutoff = 64M
