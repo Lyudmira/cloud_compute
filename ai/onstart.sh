@@ -1,34 +1,40 @@
 #!/usr/bin/env bash
 # =============================================================================
-# ai/onstart.sh — Morning restore OR pod-switch handler for RunPod.
+# ai/onstart.sh — Restore split RunPod AI snapshots from GHCR.
 #
-# Set as the pod's "Container Start Command" in RunPod, or run manually.
-# Set these env vars in the RunPod pod template / Secrets:
-#   GITHUB_USER, GITHUB_TOKEN, GHCR_AI_REPO, AI_ENV_TAG
+# Default restore profile:
+#   - base workspace: yes
+#   - conda env packages: yes
+#   - run packages: no
+#   - weight packages: no
 #
-# Behaviour:
-#   FIRST pod of the day (fresh Network Volume, no sentinel):
-#     → Installs ORAS + zstd, pulls workspace from GHCR, extracts.
-#     → Creates /workspace/.ghcr_restored sentinel.
-#     → Total time: ~2-3 min for a 15 GB workspace on a 5 Gbps pod.
+# Override with:
+#   RESTORE_BASE=1
+#   RESTORE_CONDA_ENVS=1
+#   RESTORE_RUNS=1
+#   RESTORE_WEIGHTS=1
 #
-#   CPU ↔ GPU pod switch (Volume already populated, sentinel exists):
-#     → Exits immediately.  Network Volume already has everything.
-#     → Total time: <1 second.
-#
-# End-of-day: run ai/pack.sh, then destroy the Network Volume.
+# Optional filters:
+#   RESTORE_RUN_TAGS="run-outputs-exp1 run-runs-train42"
+#   RESTORE_WEIGHT_TAGS="weights-checkpoints-exp1 weights-root"
+#   RESTORE_CONDA_TAGS="conda-nerfstudio conda-pytorch3d"
 # =============================================================================
 set -euo pipefail
 
 for f in /root/.env /workspace/.env; do [[ -f "$f" ]] && source "$f"; done
 
-# ── Configuration ─────────────────────────────────────────────────────────────
 : "${GITHUB_USER:?Set GITHUB_USER in RunPod pod env vars}"
 : "${GITHUB_TOKEN:?Set GITHUB_TOKEN in RunPod pod env vars}"
-: "${GHCR_AI_REPO:=ghcr.io/${GITHUB_USER}/vastai-ai-env}"
+: "${GHCR_AI_REPO:=ghcr.io/${GITHUB_USER}/runpod-ai-env}"
 : "${AI_ENV_TAG:=latest}"
 : "${WORKSPACE_DIR:=/workspace}"
-: "${RESTORE_CHECKPOINTS:=0}"
+: "${RESTORE_BASE:=1}"
+: "${RESTORE_CONDA_ENVS:=1}"
+: "${RESTORE_RUNS:=0}"
+: "${RESTORE_WEIGHTS:=0}"
+: "${RESTORE_RUN_TAGS:=}"
+: "${RESTORE_WEIGHT_TAGS:=}"
+: "${RESTORE_CONDA_TAGS:=}"
 ORAS_VERSION="1.2.0"
 PULL_DIR="/tmp/ai_pull_$$"
 LOG="/var/log/onstart_ai.log"
@@ -36,18 +42,6 @@ SENTINEL="${WORKSPACE_DIR}/.ghcr_restored"
 
 log() { echo "[onstart_ai $(date '+%H:%M:%S')] $*" | tee -a "$LOG"; }
 
-# ── Pod-switch detection ───────────────────────────────────────────────────────
-# If this is a CPU↔GPU switch (not a fresh morning start), the sentinel file
-# already exists on the Network Volume.  Skip the entire restore — the Volume
-# already has the workspace.  Exit 0 so the pod finishes starting normally.
-if [[ -f "$SENTINEL" ]]; then
-  log "Sentinel found — Network Volume already populated."
-  log "This looks like a CPU↔GPU pod switch.  Skipping GHCR restore."
-  log "To force a full restore: rm ${SENTINEL} && bash ai/onstart.sh"
-  exit 0
-fi
-
-# ── Install tools ─────────────────────────────────────────────────────────────
 install_oras() {
   command -v oras &>/dev/null && return
   log "Installing ORAS ${ORAS_VERSION}..."
@@ -64,9 +58,82 @@ install_zstd() {
   apt-get install -y -qq zstd
 }
 
-# ── Pull ──────────────────────────────────────────────────────────────────────
+pull_ref() {
+  local ref="$1"
+  local out_dir="$2"
+  log "Pulling ${ref}..."
+  mkdir -p "$out_dir"
+  oras pull \
+    --concurrency 4 \
+    --output "$out_dir" \
+    "$ref"
+}
+
+materialize_archive() {
+  local archive_dir="$1"
+  local archive_path
+  if ls "${archive_dir}"/*.part.* &>/dev/null 2>&1; then
+    archive_path="${archive_dir}/bundle.tar.zst"
+    cat "${archive_dir}"/*.part.* > "$archive_path"
+    rm -f "${archive_dir}"/*.part.*
+    printf '%s\n' "$archive_path"
+    return 0
+  fi
+
+  archive_path="$(find "$archive_dir" -maxdepth 1 -type f -name '*.tar.zst' | head -1)"
+  [[ -n "$archive_path" ]] || return 1
+  printf '%s\n' "$archive_path"
+}
+
+extract_ref() {
+  local ref="$1"
+  local archive_dir="$2"
+  local archive_path
+  pull_ref "$ref" "$archive_dir"
+  archive_path="$(materialize_archive "$archive_dir")" || {
+    log "ERROR: no archive found in ${archive_dir} for ${ref}"
+    exit 1
+  }
+  tar -C "$(dirname "$WORKSPACE_DIR")" \
+    --use-compress-program="zstd -d -T0" \
+    -xf "$archive_path"
+}
+
+pull_manifest_names() {
+  local manifest_dir="${PULL_DIR}/manifest"
+  pull_ref "${GHCR_AI_REPO}:${AI_ENV_TAG}-manifest" "$manifest_dir"
+  find "$manifest_dir" -maxdepth 1 -type f -name 'manifest.json' | head -1
+}
+
+extract_group_from_manifest() {
+  local manifest_file="$1"
+  local kind="$2"
+  local mode="$3"
+  local filter_tags="$4"
+  local entry tag ref archive_dir
+
+  [[ "$mode" == "1" ]] || return 0
+
+  while IFS= read -r entry; do
+    tag="$(printf '%s\n' "$entry" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')"
+    [[ -n "$tag" ]] || continue
+    if [[ -n "$filter_tags" ]] && [[ " ${filter_tags} " != *" ${tag} "* ]]; then
+      continue
+    fi
+    ref="${GHCR_AI_REPO}:${tag}"
+    archive_dir="${PULL_DIR}/${tag}"
+    extract_ref "$ref" "$archive_dir"
+  done < <(grep "\"kind\":\"${kind}\"" "$manifest_file")
+}
+
 mkdir -p "$PULL_DIR"
 trap 'rm -rf "$PULL_DIR"' EXIT
+
+if [[ -f "$SENTINEL" ]]; then
+  log "Sentinel found — Network Volume already populated."
+  log "Skipping restore. Remove ${SENTINEL} to force a fresh restore."
+  exit 0
+fi
 
 install_oras
 install_zstd
@@ -74,57 +141,24 @@ install_zstd
 log "Logging in to ghcr.io..."
 echo "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_USER" --password-stdin
 
-log "Pulling from ${GHCR_AI_REPO}:${AI_ENV_TAG}..."
-oras pull \
-  --concurrency 4 \
-  --output "$PULL_DIR" \
-  "${GHCR_AI_REPO}:${AI_ENV_TAG}"
+mkdir -p "$(dirname "$WORKSPACE_DIR")"
+manifest_file="$(pull_manifest_names)"
+[[ -n "$manifest_file" ]] || { log "ERROR: snapshot manifest not found."; exit 1; }
 
-log "Downloaded:"
-ls -lh "$PULL_DIR"
+log "Restore profile:"
+log "  base:   ${RESTORE_BASE}"
+log "  conda:  ${RESTORE_CONDA_ENVS}"
+log "  runs:   ${RESTORE_RUNS}"
+log "  weight: ${RESTORE_WEIGHTS}"
 
-# ── Reassemble splits if workspace was chunked ────────────────────────────────
-if ls "${PULL_DIR}/workspace.part."* &>/dev/null 2>&1; then
-  log "Reassembling split parts..."
-  cat "${PULL_DIR}/workspace.part."* > "${PULL_DIR}/workspace.tar.zst"
-  rm -f "${PULL_DIR}/workspace.part."*
-  log "Reassembly done."
+if (( RESTORE_BASE )); then
+  extract_ref "${GHCR_AI_REPO}:${AI_ENV_TAG}-base" "${PULL_DIR}/base"
 fi
 
-# ── Extract workspace ─────────────────────────────────────────────────────────
-ARCHIVE="${PULL_DIR}/workspace.tar.zst"
-[[ -f "$ARCHIVE" ]] || { log "ERROR: workspace.tar.zst not found in pull output."; exit 1; }
+extract_group_from_manifest "$manifest_file" "conda-env" "$RESTORE_CONDA_ENVS" "$RESTORE_CONDA_TAGS"
+extract_group_from_manifest "$manifest_file" "run" "$RESTORE_RUNS" "$RESTORE_RUN_TAGS"
+extract_group_from_manifest "$manifest_file" "weights" "$RESTORE_WEIGHTS" "$RESTORE_WEIGHT_TAGS"
 
-WORKSPACE_PARENT="$(dirname "$WORKSPACE_DIR")"
-log "Extracting to ${WORKSPACE_PARENT}..."
-mkdir -p "$WORKSPACE_PARENT"
-tar -C "$WORKSPACE_PARENT" \
-  --use-compress-program="zstd -d -T0" \
-  -xf "$ARCHIVE"
-rm -f "$ARCHIVE"
-log "Workspace extracted to ${WORKSPACE_DIR}."
-
-# ── Optional: pull checkpoints from R2 ───────────────────────────────────────
-if (( RESTORE_CHECKPOINTS )) && [[ -n "${R2_ACCOUNT_ID:-}" ]]; then
-  log "Pulling checkpoints from R2..."
-  command -v rclone &>/dev/null || curl -sSL https://rclone.org/install.sh | bash
-  mkdir -p "${HOME}/.config/rclone"
-  cat > "${HOME}/.config/rclone/rclone.conf" <<RCLONE
-[r2]
-type = s3
-provider = Cloudflare
-access_key_id = ${R2_ACCESS_KEY_ID}
-secret_access_key = ${R2_SECRET_ACCESS_KEY}
-endpoint = https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
-acl = private
-RCLONE
-  rclone copy "r2:${R2_BUCKET:-vastai-private}/${R2_CKPT_PREFIX:-checkpoints}/" \
-    "${WORKSPACE_DIR}/checkpoints/" \
-    --transfers 8 --progress --stats-one-line \
-    || log "WARNING: rclone checkpoint sync failed."
-fi
-
-# Mark this volume as restored so subsequent pod switches skip the GHCR pull.
 touch "$SENTINEL"
 
 log "======================================"
@@ -132,7 +166,4 @@ log "Restore complete."
 log "  Workspace: ${WORKSPACE_DIR}"
 log "  Sentinel:  ${SENTINEL}"
 log "  Full log:  ${LOG}"
-log ""
-log "CPU↔GPU switches will now skip restore (sentinel present)."
-log "End of day: run ai/pack.sh, then destroy the Network Volume."
 log "======================================"

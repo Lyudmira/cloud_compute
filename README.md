@@ -69,29 +69,33 @@ That makes the AI track optimized for:
 
 ### Storage model
 
-- **GHCR** stores the workspace snapshot as an OCI artifact
-- **R2** is optional and is meant for things that should not live in GHCR:
-  - checkpoints
-  - datasets
-  - large model weights
+The AI side now uses **split GHCR snapshots**, not one monolithic tarball.
 
-By default the GHCR snapshot excludes:
+For a tag like `2026-03-10`, `ai/pack.sh` pushes multiple independent snapshot tags:
 
-- `*.ckpt`
-- `*.pth`
-- `*.safetensors`
-- `*.h5`
-- `*.bin`
-- `outputs/`
-- `wandb/`
-- `runs/`
-- `.git`
-- `__pycache__/`
+- `2026-03-10-base`
+  - main workspace without conda envs, runs, or weight groups
+- `2026-03-10-conda-<env>`
+  - one package per conda env
+- `2026-03-10-run-<root>-<name>`
+  - one package per immediate subdirectory under `runs/`, `outputs/`, or `wandb/`
+- `2026-03-10-weights-<group>`
+  - one package per immediate subdirectory under `checkpoints/`
+- `2026-03-10-weights-root`
+  - root-level loose weight files if they exist
+- `2026-03-10-manifest`
+  - JSON index describing every snapshot tag produced for that date
 
-The intent is:
+This changes the restore model in an important way:
 
-- GHCR = fast reproducible environment restore
-- R2 = bulky training artifacts and data
+- GHCR is still the primary backup target
+- but now it is also realistic to pull only:
+  - the base workspace
+  - one conda env
+  - one run directory
+  - one checkpoint group
+
+That makes local selective download practical and keeps each pushed archive further away from the 10 GB per-layer limit.
 
 ### Step 1: configure `ai/.env`
 
@@ -109,14 +113,14 @@ GHCR_AI_REPO=ghcr.io/your-github-username/runpod-ai-env
 
 WORKSPACE_DIR=/workspace
 AI_ENV_TAG=latest
+CONDA_ENVS_DIRS="/workspace/miniconda3/envs /workspace/conda/envs"
+RUN_ROOTS="runs outputs wandb"
+WEIGHT_ROOTS="checkpoints"
 
-R2_ACCOUNT_ID=...
-R2_ACCESS_KEY_ID=...
-R2_SECRET_ACCESS_KEY=...
-R2_BUCKET=ai-private
-R2_CKPT_PREFIX=checkpoints
-R2_DATA_PREFIX=datasets
-RESTORE_CHECKPOINTS=0
+RESTORE_BASE=1
+RESTORE_CONDA_ENVS=1
+RESTORE_RUNS=0
+RESTORE_WEIGHTS=0
 ```
 
 Notes:
@@ -124,7 +128,9 @@ Notes:
 - `GITHUB_TOKEN` needs package permissions for GHCR
 - `WORKSPACE_DIR` defaults to `/workspace`
 - `AI_ENV_TAG` is the snapshot tag you push and later restore
-- `RESTORE_CHECKPOINTS=1` enables checkpoint pull during restore
+- `CONDA_ENVS_DIRS` lets you split one conda env per package
+- `RUN_ROOTS` and `WEIGHT_ROOTS` control which directories are split into separate packages
+- restore flags let you decide what to bring back on a fresh pod
 
 ### Step 2: end of day, pack the workspace
 
@@ -138,9 +144,11 @@ What it does:
 
 1. Logs into `ghcr.io`
 2. Removes `/workspace/.ghcr_restored` so the next fresh pod will restore again
-3. Archives `/workspace` with `zstd`
-4. Splits the archive if it exceeds the safe GHCR layer size threshold
-5. Pushes the archive and a small manifest to GHCR via ORAS
+3. Packs the core workspace into a `base` snapshot
+4. Packs each conda env into its own snapshot tag
+5. Packs each run/output/wandb subdirectory into its own snapshot tag
+6. Packs each checkpoint group into its own snapshot tag
+7. Pushes a manifest snapshot that indexes everything for this date
 
 Useful variants:
 
@@ -148,8 +156,8 @@ Useful variants:
 # keep default tag from ai/.env
 bash ai/pack.sh
 
-# explicitly include large model weights too
-bash ai/pack.sh --tag v2 --include-weights
+# use an explicit snapshot tag
+bash ai/pack.sh --tag 2026-03-10
 ```
 
 After `ai/pack.sh` completes, the intended workflow is:
@@ -180,11 +188,37 @@ What `ai/onstart.sh` does on a fresh volume:
 1. Installs ORAS if needed
 2. Installs `zstd` if needed
 3. Logs into GHCR
-4. Pulls the snapshot artifact
-5. Reassembles split archives if necessary
-6. Extracts the workspace into `/workspace`
-7. Optionally pulls checkpoints from R2
-8. Writes `/workspace/.ghcr_restored`
+4. Pulls the manifest snapshot for the requested date
+5. Restores `base` by default
+6. Restores conda env snapshots by default
+7. Restores runs and weights only if you enable those restore flags
+8. Reassembles split archives if a specific package was chunked
+9. Extracts into `/workspace`
+10. Writes `/workspace/.ghcr_restored`
+
+Default restore behavior:
+
+- `RESTORE_BASE=1`
+- `RESTORE_CONDA_ENVS=1`
+- `RESTORE_RUNS=0`
+- `RESTORE_WEIGHTS=0`
+
+So the default pod boot path is now:
+
+- recover the working environment
+- do **not** automatically pull all training outputs or checkpoints
+
+This keeps startup smaller while still backing everything up to GHCR at the end of the day.
+
+You can also restore only specific packages:
+
+```bash
+RESTORE_RUNS=1
+RESTORE_RUN_TAGS="run-outputs-exp1 run-runs-train42"
+
+RESTORE_WEIGHTS=1
+RESTORE_WEIGHT_TAGS="weights-checkpoints-exp1 weights-root"
+```
 
 Typical restore timing for a moderate workspace:
 
@@ -209,29 +243,15 @@ That means you can do things like:
 3. attach the same volume to a GPU pod
 4. start working immediately
 
-### Optional: checkpoints on R2
-
-If you want training outputs outside GHCR, use R2 separately.
-
-Example:
-
-```bash
-rclone copy ./outputs/ r2:ai-private/checkpoints/run-$(date +%Y%m%d)/ --progress
-```
-
-If `RESTORE_CHECKPOINTS=1`, `ai/onstart.sh` will try to copy the checkpoint prefix back into:
-
-```text
-/workspace/checkpoints/
-```
-
 ### AI tradeoffs
 
 Pros:
 
-- very fast environment recovery
 - reproducible workspace snapshots
-- cheap persistent metadata in GHCR
+- base restore stays relatively small
+- conda envs no longer bloat the main workspace package
+- runs and checkpoints are backed up without forcing them into the base package
+- selective download from GHCR is now realistic
 - supports CPU/GPU switching cleanly
 
 Cons:
